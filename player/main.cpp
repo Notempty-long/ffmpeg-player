@@ -2,11 +2,11 @@
 //
 // Features:
 //   * prints media info (container, duration, codecs, resolution, fps, audio)
-//   * /night (or --night): re-encodes through ffmpeg.exe with
-//        [0:v]setpts=PTS/1.35[v]
-//        [0:a]asetrate=<sampleRate>*1.35,aresample=<sampleRate>[a]
-//        -c:v libx264 -crf 18 -preset fast -c:a aac -b:a 192k
-//     then plays the result
+//   * /night (or --night): plays at 1.35x speed with pitch shift, applied
+//     live to the decoded frames/samples (no temp file, no re-encode):
+//        video: setpts=PTS/1.35   (timestamps divided by 1.35)
+//        audio: asetrate=<rate>*1.35,aresample=<rate>
+//     Equivalent to the old ffmpeg.exe pass, minus the intermediate file.
 //   * decodes video frames and presents them in a Win32 window
 //   * decodes audio, resamples it, and plays it through waveOut
 //
@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,55 +65,15 @@ std::string toUtf8(const std::wstring& src) {
     return out;
 }
 
-std::wstring exeDir() {
-    wchar_t path[MAX_PATH * 4] = {};
-    GetModuleFileNameW(nullptr, path, (DWORD)std::size(path));
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash) *slash = 0;
-    return path;
-}
-
 bool fileExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-std::wstring findFfmpegExe() {
-    // 1) explicit override
-    wchar_t buf[32768] = {};
-    DWORD n = GetEnvironmentVariableW(L"FFMPEG_EXE", buf, (DWORD)std::size(buf));
-    if (n > 0 && n < std::size(buf) && fileExists(buf)) return buf;
-
-    // 2) next to the player / up a few levels (build\ -> player\ -> project\)
-    const std::wstring dir = exeDir();
-    const wchar_t* rel[] = {
-        L"\\ffmpeg\\bin\\ffmpeg.exe",
-        L"\\..\\ffmpeg\\bin\\ffmpeg.exe",
-        L"\\..\\..\\ffmpeg\\bin\\ffmpeg.exe",
-        L"\\..\\..\\..\\ffmpeg\\bin\\ffmpeg.exe",
-    };
-    for (const wchar_t* r : rel) {
-        std::wstring cand = dir + r;
-        if (fileExists(cand)) return cand;
-    }
-
-    // 3) PATH
-    wchar_t found[32768] = {};
-    if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, (DWORD)std::size(found),
-                    found, nullptr)) {
-        return found;
-    }
-    return {};
-}
-
 struct Probe {
     bool ok = false;
-    bool hasAudio = false;
-    int sampleRate = 0;
     int width = 0;
     int height = 0;
-    std::string formatName;
-    double duration = 0.0;
 };
 
 void printInfo(AVFormatContext* fmt) {
@@ -168,87 +129,17 @@ Probe probeFile(const std::string& path) {
     printInfo(fmt);
 
     p.ok = true;
-    p.formatName = fmt->iformat ? fmt->iformat->name : "";
-    if (fmt->duration != AV_NOPTS_VALUE)
-        p.duration = (double)fmt->duration / AV_TIME_BASE;
 
     for (unsigned i = 0; i < fmt->nb_streams; ++i) {
         AVCodecParameters* cp = fmt->streams[i]->codecpar;
         if (cp->codec_type == AVMEDIA_TYPE_VIDEO && p.width == 0) {
             p.width = cp->width;
             p.height = cp->height;
-        } else if (cp->codec_type == AVMEDIA_TYPE_AUDIO && !p.hasAudio) {
-            p.hasAudio = true;
-            p.sampleRate = cp->sample_rate;
         }
     }
 
     avformat_close_input(&fmt);
     return p;
-}
-
-// Runs ffmpeg.exe to produce the /night version. Returns temp path or empty.
-std::wstring applyNightEffect(const std::wstring& input, const Probe& info,
-                              std::wstring& ffmpegPathOut) {
-    ffmpegPathOut = findFfmpegExe();
-    if (ffmpegPathOut.empty()) {
-        fprintf(stderr,
-                "error: /night needs ffmpeg.exe. Put it in PATH, set FFMPEG_EXE, "
-                "or place it at <project>\\ffmpeg\\bin\\ffmpeg.exe.\n");
-        return {};
-    }
-
-    wchar_t tmpDir[MAX_PATH] = {};
-    GetTempPathW((DWORD)std::size(tmpDir), tmpDir);
-    std::wstring out = std::wstring(tmpDir) + L"ffmpeg_player_night_" +
-                       std::to_wstring(GetCurrentProcessId()) + L".mp4";
-
-    wchar_t speed[32];
-    swprintf(speed, std::size(speed), L"%.4g", kNightSpeed);
-
-    std::wstring filter = L"[0:v]setpts=PTS/" + std::wstring(speed) + L"[v]";
-    const bool withAudio = info.hasAudio && info.sampleRate > 0;
-    if (withAudio) {
-        filter += L";[0:a]asetrate=" + std::to_wstring(info.sampleRate) +
-                  L"*" + speed + L",aresample=" +
-                  std::to_wstring(info.sampleRate) + L"[a]";
-    }
-
-    std::wstring cmd = L"\"" + ffmpegPathOut + L"\" -hide_banner -y -i \"" +
-                       input + L"\" -filter_complex \"" + filter + L"\" -map \"[v]\" ";
-    if (withAudio) cmd += L"-map \"[a]\" ";
-    cmd += L"-c:v libx264 -crf 18 -preset fast ";
-    if (withAudio) cmd += L"-c:a aac -b:a 192k ";
-    cmd += L"\"" + out + L"\"";
-
-    printf("\n/night: applying effect at speed %.2f (audio %d Hz)\n", kNightSpeed,
-           withAudio ? info.sampleRate : 0);
-    fflush(stdout);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::wstring mutableCmd = cmd;  // CreateProcessW wants a writable buffer
-    if (!CreateProcessW(ffmpegPathOut.c_str(), mutableCmd.data(), nullptr, nullptr,
-                        TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        fprintf(stderr, "error: failed to start ffmpeg (Win32 error %lu)\n",
-                GetLastError());
-        return {};
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-
-    if (code != 0) {
-        fprintf(stderr, "error: ffmpeg failed with exit code %lu\n", code);
-        DeleteFileW(out.c_str());
-        return {};
-    }
-    printf("/night: done -> %ls\n\n", out.c_str());
-    fflush(stdout);
-    return out;
 }
 
 struct QueuedFrame {
@@ -258,7 +149,8 @@ struct QueuedFrame {
 
 class Player {
 public:
-    Player(HWND hwnd, const std::string& path) : hwnd_(hwnd), path_(path) {}
+    Player(HWND hwnd, const std::string& path, bool night)
+        : hwnd_(hwnd), path_(path), night_(night) {}
     ~Player() { cleanup(); }
 
     bool open();
@@ -289,6 +181,7 @@ private:
 
     HWND hwnd_ = nullptr;
     std::string path_;
+    bool night_ = false;
     std::atomic<bool> stop_{false};
     std::thread thread_;
 
@@ -409,10 +302,16 @@ bool Player::setupAudio() {
     outRate_ = adec_->sample_rate;
     if (outRate_ < 8000 || outRate_ > 192000) outRate_ = 48000;
 
+    // /night speeds audio up and raises its pitch, matching
+    //   asetrate=<rate>*1.35,aresample=<rate>
+    // by telling the resampler the source runs at 1.35x the real rate.
+    int inRate = adec_->sample_rate;
+    if (night_) inRate = (int)std::lround(inRate * kNightSpeed);
+
     AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
     int ret = swr_alloc_set_opts2(&swr_, &outLayout, AV_SAMPLE_FMT_S16, outRate_,
-                                  &adec_->ch_layout, adec_->sample_fmt,
-                                  adec_->sample_rate, 0, nullptr);
+                                  &adec_->ch_layout, adec_->sample_fmt, inRate,
+                                  0, nullptr);
     if (ret < 0 || !swr_ || swr_init(swr_) < 0) {
         fprintf(stderr, "warning: cannot init audio resampler\n");
         return false;
@@ -523,8 +422,11 @@ void Player::receiveVideoFrames() {
         double pts;
         if (frame->pts != AV_NOPTS_VALUE) {
             pts = frame->pts * av_q2d(vtb_);
+            // /night: setpts=PTS/1.35 — compress the presentation timeline.
+            if (night_) pts /= kNightSpeed;
         } else {
-            pts = lastQueuedPts_ + 1.0 / fps_;
+            pts = lastQueuedPts_ +
+                  (night_ ? 1.0 / (fps_ * kNightSpeed) : 1.0 / fps_);
         }
         if (pts < lastQueuedPts_ - 0.5) pts = lastQueuedPts_;  // bogus timestamps
         lastQueuedPts_ = pts;
@@ -813,8 +715,8 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 void usage() {
     printf(
         "Usage: player.exe [--night] [--auto-close SECONDS] <video-file>\n"
-        "  /night, --night    speed up 1.35x with pitch shift (re-encodes via "
-        "ffmpeg.exe)\n"
+        "  /night, --night    play at 1.35x speed with pitch shift "
+        "(applied live, no temp file)\n"
         "  --auto-close N     close the window automatically after N seconds\n");
 }
 
@@ -852,26 +754,12 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    std::wstring playbackPath = input;
-    std::wstring tempFile;
-    bool tempCreated = false;
-
     // 1) video info
     Probe info = probeFile(toUtf8(input));
     if (!info.ok) return 1;
 
-    // 2) optional /night effect
-    if (night) {
-        std::wstring ffmpegPath;
-        std::wstring out = applyNightEffect(input, info, ffmpegPath);
-        if (out.empty()) return 1;
-        playbackPath = out;
-        tempFile = out;
-        tempCreated = true;
-    }
-
-    // 3) window + playback
-    Player player(nullptr, toUtf8(playbackPath));
+    // 2) /night is applied live during playback; no temp file is written.
+    Player player(nullptr, toUtf8(input), night);
     if (!player.open()) return 1;
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
@@ -933,8 +821,5 @@ int wmain(int argc, wchar_t** argv) {
     player.stopAndJoin();
     player.cleanup();
 
-    if (tempCreated) {
-        DeleteFileW(tempFile.c_str());
-    }
     return 0;
 }
