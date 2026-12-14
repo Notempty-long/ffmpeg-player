@@ -309,7 +309,8 @@ private:
     int imgW_ = 0, imgH_ = 0;
     uint64_t framesShown_ = 0;
 
-    // Cached offscreen buffer for flicker-free presentation.
+    // Cached offscreen buffer for flicker-free presentation (protected by gdiMutex_).
+    std::mutex gdiMutex_;
     HDC memDC_ = nullptr;
     HBITMAP memBmp_ = nullptr;
     HGDIOBJ memOldBmp_ = nullptr;
@@ -499,17 +500,20 @@ void Player::cleanup() {
     closeAudio();
     for (auto& q : queue_) av_frame_free(&q.frame);
     queue_.clear();
-    if (memDC_ && memOldBmp_) {
-        SelectObject(memDC_, memOldBmp_);
-        memOldBmp_ = nullptr;
-    }
-    if (memBmp_) {
-        DeleteObject(memBmp_);
-        memBmp_ = nullptr;
-    }
-    if (memDC_) {
-        DeleteDC(memDC_);
-        memDC_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gdiMutex_);
+        if (memDC_ && memOldBmp_) {
+            SelectObject(memDC_, memOldBmp_);
+            memOldBmp_ = nullptr;
+        }
+        if (memBmp_) {
+            DeleteObject(memBmp_);
+            memBmp_ = nullptr;
+        }
+        if (memDC_) {
+            DeleteDC(memDC_);
+            memDC_ = nullptr;
+        }
     }
     if (sws_) {
         sws_freeContext(sws_);
@@ -767,6 +771,12 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
     case WM_SIZE:
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_DPICHANGED: {
+        RECT* prc = reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(hwnd, nullptr, prc->left, prc->top, prc->right - prc->left,
+                     prc->bottom - prc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -784,11 +794,12 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
             return 0;
         }
 
-        // Compose the whole client area in a cached offscreen bitmap and
-        // copy it with a single BitBlt. This avoids the black-flash (erase
-        // then draw) and the tearing from painting directly to the window.
-        if (!self->memDC_ || !self->memBmp_ || self->memW_ != cw ||
-            self->memH_ != ch) {
+        std::lock_guard<std::mutex> gdiLock(self->gdiMutex_);
+
+        // Compose the client area in a cached offscreen bitmap.
+        // Allocate with hysteresis (only grow or if invalid) to prevent resize churn.
+        if (!self->memDC_ || !self->memBmp_ || self->memW_ < cw ||
+            self->memH_ < ch) {
             if (self->memDC_ && self->memOldBmp_) {
                 SelectObject(self->memDC_, self->memOldBmp_);
                 self->memOldBmp_ = nullptr;
@@ -801,12 +812,14 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 DeleteDC(self->memDC_);
                 self->memDC_ = nullptr;
             }
+            const int allocW = std::max(cw, 1920);
+            const int allocH = std::max(ch, 1080);
             self->memDC_ = CreateCompatibleDC(hdc);
-            self->memBmp_ = CreateCompatibleBitmap(hdc, cw, ch);
+            self->memBmp_ = CreateCompatibleBitmap(hdc, allocW, allocH);
             if (self->memDC_ && self->memBmp_) {
                 self->memOldBmp_ = SelectObject(self->memDC_, self->memBmp_);
-                self->memW_ = cw;
-                self->memH_ = ch;
+                self->memW_ = allocW;
+                self->memH_ = allocH;
             } else {
                 if (self->memBmp_) {
                     DeleteObject(self->memBmp_);
@@ -823,12 +836,13 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
 
         HDC mem = self->memDC_;
-        FillRect(mem, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        // Fill only the active client rect portion of the larger allocation.
+        RECT activeRc = {0, 0, cw, ch};
+        FillRect(mem, &activeRc, (HBRUSH)GetStockObject(BLACK_BRUSH));
 
         {
             std::lock_guard<std::mutex> lock(self->imgMutex_);
             if (self->imgW_ > 0 && self->imgH_ > 0 && !self->img_.empty()) {
-                // Aspect-fit.
                 const double srcAspect = (double)self->imgW_ / self->imgH_;
                 const double dstAspect = (double)cw / ch;
                 int dw, dh;
