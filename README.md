@@ -7,18 +7,17 @@ Minimal Windows video player built directly on the FFmpeg libraries
 
 - Prints media info: container, duration, bitrate, codecs, resolution, fps,
   audio sample rate/channels.
-- `/night` (`--night`) mode: re-encodes through `ffmpeg.exe` with the
-  "night" effect (1.35× speed-up with pitch shift) and plays the result:
+- `/night` (`--night`) mode: plays the video at 1.35× speed with raised
+  pitch, applied live to the decoded streams — no temp file, no re-encode:
 
   ```
-  -filter_complex "[0:v]setpts=PTS/1.35[v];[0:a]asetrate=<sr>*1.35,aresample=<sr>[a]"
-  -map "[v]" -map "[a]"
-  -c:v libx264 -crf 18 -preset fast
-  -c:a aac -b:a 192k
+  video: setpts=PTS/1.35
+  audio: asetrate=<sr>*1.35,aresample=<sr>
   ```
 
-  `<sr>` is the audio track's sample rate. Files without audio skip the
-  audio filter/map.
+  `<sr>` is the audio track's sample rate. Files without audio still get
+  the sped-up video. (This replaces the old ffmpeg.exe transcode pass, so
+  output quality is now the source quality.)
 - Decodes video frames and presents them in a resizable Win32 window
   (aspect-fit, `Esc` closes).
 - Decodes audio, resamples to 16-bit stereo PCM, and plays it via `waveOut`.
@@ -32,7 +31,7 @@ Minimal Windows video player built directly on the FFmpeg libraries
   <https://github.com/BtbN/FFmpeg-Builds/releases>), providing:
   - `ffmpeg\include\...`
   - `ffmpeg\lib\*.lib`
-  - `ffmpeg\bin\ffmpeg.exe` and the runtime DLLs
+  - the runtime DLLs in `ffmpeg\bin`
 
 ## Build
 
@@ -51,14 +50,13 @@ player\build\player.exe --night path\to\video.mp4
 
 Options:
 
-- `--night`, `/night` — apply the 1.35× effect before playback
-  (requires `ffmpeg.exe` in `PATH`, `FFMPEG_EXE`, or `..\ffmpeg\bin`).
+- `--night`, `/night` — play at 1.35× speed with pitch shift (applied live).
 - `--auto-close N` — close after N seconds (useful for smoke tests).
 - `--help`
 
 ## Notes
 
-- The `/night` pass writes a temp file to `%TEMP%` and deletes it on exit.
+- `/night` writes nothing to disk; playback works directly off the input file.
 - `ffmpeg/` is git-ignored; download it separately as described above.
 - This links against the **GPL** FFmpeg build; mind the license if you
   distribute binaries.
