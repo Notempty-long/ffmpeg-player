@@ -309,6 +309,12 @@ private:
     int imgW_ = 0, imgH_ = 0;
     uint64_t framesShown_ = 0;
 
+    // Cached offscreen buffer for flicker-free presentation.
+    HDC memDC_ = nullptr;
+    HBITMAP memBmp_ = nullptr;
+    HGDIOBJ memOldBmp_ = nullptr;
+    int memW_ = 0, memH_ = 0;
+
     std::deque<QueuedFrame> queue_;
     double lastQueuedPts_ = 0.0;
 
@@ -493,6 +499,18 @@ void Player::cleanup() {
     closeAudio();
     for (auto& q : queue_) av_frame_free(&q.frame);
     queue_.clear();
+    if (memDC_ && memOldBmp_) {
+        SelectObject(memDC_, memOldBmp_);
+        memOldBmp_ = nullptr;
+    }
+    if (memBmp_) {
+        DeleteObject(memBmp_);
+        memBmp_ = nullptr;
+    }
+    if (memDC_) {
+        DeleteDC(memDC_);
+        memDC_ = nullptr;
+    }
     if (sws_) {
         sws_freeContext(sws_);
         sws_ = nullptr;
@@ -667,8 +685,8 @@ void Player::showFrame(AVFrame* frame) {
         imgH_ = vh_;
     }
     ++framesShown_;
+    // Only ask the UI thread to repaint; never paint from this thread.
     InvalidateRect(hwnd_, nullptr, FALSE);
-    UpdateWindow(hwnd_);
 }
 
 void Player::displayDue(double now, bool force) {
@@ -746,21 +764,70 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_SIZE:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        const int cw = rc.right - rc.left;
+        const int ch = rc.bottom - rc.top;
 
         Player* self = reinterpret_cast<Player*>(
             GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (self) {
+
+        if (!self || cw <= 0 || ch <= 0) {
+            FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        // Compose the whole client area in a cached offscreen bitmap and
+        // copy it with a single BitBlt. This avoids the black-flash (erase
+        // then draw) and the tearing from painting directly to the window.
+        if (!self->memDC_ || !self->memBmp_ || self->memW_ != cw ||
+            self->memH_ != ch) {
+            if (self->memDC_ && self->memOldBmp_) {
+                SelectObject(self->memDC_, self->memOldBmp_);
+                self->memOldBmp_ = nullptr;
+            }
+            if (self->memBmp_) {
+                DeleteObject(self->memBmp_);
+                self->memBmp_ = nullptr;
+            }
+            if (self->memDC_) {
+                DeleteDC(self->memDC_);
+                self->memDC_ = nullptr;
+            }
+            self->memDC_ = CreateCompatibleDC(hdc);
+            self->memBmp_ = CreateCompatibleBitmap(hdc, cw, ch);
+            if (self->memDC_ && self->memBmp_) {
+                self->memOldBmp_ = SelectObject(self->memDC_, self->memBmp_);
+                self->memW_ = cw;
+                self->memH_ = ch;
+            } else {
+                if (self->memBmp_) {
+                    DeleteObject(self->memBmp_);
+                    self->memBmp_ = nullptr;
+                }
+                if (self->memDC_) {
+                    DeleteDC(self->memDC_);
+                    self->memDC_ = nullptr;
+                }
+                FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+        }
+
+        HDC mem = self->memDC_;
+        FillRect(mem, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+
+        {
             std::lock_guard<std::mutex> lock(self->imgMutex_);
-            const int cw = rc.right - rc.left;
-            const int ch = rc.bottom - rc.top;
-            if (self->imgW_ > 0 && self->imgH_ > 0 && !self->img_.empty() &&
-                cw > 0 && ch > 0) {
+            if (self->imgW_ > 0 && self->imgH_ > 0 && !self->img_.empty()) {
                 // Aspect-fit.
                 const double srcAspect = (double)self->imgW_ / self->imgH_;
                 const double dstAspect = (double)cw / ch;
@@ -783,13 +850,15 @@ LRESULT CALLBACK Player::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
 
-                SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, nullptr);
-                StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, self->imgW_,
+                SetStretchBltMode(mem, HALFTONE);
+                SetBrushOrgEx(mem, 0, 0, nullptr);
+                StretchDIBits(mem, dx, dy, dw, dh, 0, 0, self->imgW_,
                               self->imgH_, self->img_.data(), &bmi,
                               DIB_RGB_COLORS, SRCCOPY);
             }
         }
+
+        BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
         return 0;
     }
